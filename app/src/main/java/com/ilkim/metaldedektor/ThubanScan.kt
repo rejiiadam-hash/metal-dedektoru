@@ -29,6 +29,8 @@ class ThubanScan private constructor(
     /** Zikzak yön etkisi düzeltilmiş ızgara. */
     val corrected: Array<FloatArray>
     val directionBias: Float        // yukarı ve aşağı yürünen hatlar arasındaki medyan farkı
+    val directionCorrected: Boolean // yön düzeltmesi uygulandı mı
+    val stripeRatio: Float          // hatlar arası seviye farkı / hat içi oynama (büyükse tutarsız tarama)
     val artifacts: List<Artifact>
     val anomalies: List<Anomaly>
     val robustStd: Float
@@ -70,11 +72,33 @@ class ThubanScan private constructor(
             return if (vals.isEmpty()) Float.NaN else median(vals.toFloatArray())
         }
         val mUp = groupMedian(true); val mDown = groupMedian(false)
-        val mAll = median(all.toFloatArray())
+        val clean = (0 until width).flatMap { x -> raw[x].filterIndexed { y, v -> !v.isNaN() && !isArtifact(x, y) } }
+        val mAll = median(clean.toFloatArray())
         directionBias = if (mUp.isNaN() || mDown.isNaN()) 0f else mUp - mDown
 
+        // Hat medyanları: hatlar arası seviye farkı (şeritlenme) ve yön etkisinin tutarlılığı
+        val lineMed = FloatArray(width) { x ->
+            val v = raw[x].filterIndexed { y, vv -> !vv.isNaN() && !isArtifact(x, y) }.toFloatArray()
+            if (v.isEmpty()) Float.NaN else median(v)
+        }
+        val withinLine = median(FloatArray(width) { x ->
+            val v = raw[x].filterIndexed { y, vv -> !vv.isNaN() && !isArtifact(x, y) }.toFloatArray()
+            if (v.size < 2) 0f else mad(v) * 1.4826f
+        }).coerceAtLeast(5f)
+        val lm = lineMed.filter { !it.isNaN() }.toFloatArray()
+        stripeRatio = if (lm.size < 2) 0f else (mad(lm) * 1.4826f) / withinLine
+        fun groupSpread(up: Boolean): Float {
+            val g = (0 until width).filter { walkUp[it] == up && !lineMed[it].isNaN() }.map { lineMed[it] }.toFloatArray()
+            return if (g.size < 2) Float.NaN else mad(g) * 1.4826f
+        }
+        val sUp = groupSpread(true); val sDown = groupSpread(false)
+        // Yön düzeltmesi yalnızca: iki yönde de en az 2 hat var ve yön farkı, aynı yöndeki hatların kendi
+        // aralarındaki farktan belirgin şekilde büyük (yani etki tutarlı).
+        directionCorrected = !sUp.isNaN() && !sDown.isNaN() &&
+            abs(directionBias) > 2f * max(max(sUp, sDown), withinLine)
+
         corrected = Array(width) { x ->
-            val base = if (walkUp[x]) mUp else mDown
+            val base = if (directionCorrected) (if (walkUp[x]) mUp else mDown) else mAll
             FloatArray(height) { y ->
                 val v = raw[x][y]
                 when {
@@ -146,15 +170,21 @@ class ThubanScan private constructor(
                 "${it.value.roundToInt()} (hattın geri kalanından ${it.deviation.roundToInt()} fark). " +
                 "Büyük olasılıkla cihaz dengelenmeden ölçüm ya da dönüş anı → analizden çıkarıldı.")
         }
-        val biasRatio = abs(directionBias) / robustStd
-        if (biasRatio > 1.5f) {
+        if (directionCorrected) {
             appendLine("• Yön etkisi VAR: yukarı yürünen hatlar aşağı yürünenlerden ortalama " +
-                "${directionBias.roundToInt()} farklı. Bu, zemin değil yürüyüş yönü/cihaz açısı kaynaklı " +
-                "olabilir; düzeltilmiş haritada giderildi.")
+                "${directionBias.roundToInt()} farklı ve bu fark tutarlı. Yürüyüş yönü/cihaz açısı kaynaklı; " +
+                "düzeltilmiş haritada giderildi.")
+        } else if (abs(directionBias) > robustStd) {
+            appendLine("• Yön farkı var (${directionBias.roundToInt()}) ama aynı yönde yürünen hatlar da birbirinden " +
+                "çok farklı; bu yüzden yön düzeltmesi UYGULANMADI.")
         } else appendLine("• Belirgin yön etkisi yok.")
+        val striped = stripeRatio > 2f
+        if (striped) appendLine("• Hatlar arası seviye farkı yüksek (oran ${"%.1f".format(stripeRatio)}). " +
+            "Komşu hatlar çok farklı ölçmüş: cihaz yüksekliği/açısı değişmiş ya da sensör kaymış olabilir. " +
+            "Hat boyu uzanan şeritler hedef değil ölçüm izi olabilir.")
         val quality = when {
-            artifacts.size >= 3 || biasRatio > 3 -> "ZAYIF"
-            artifacts.isNotEmpty() || biasRatio > 1.5f -> "ORTA"
+            artifacts.size >= 3 || stripeRatio > 4f -> "ZAYIF"
+            artifacts.isNotEmpty() || striped || directionCorrected -> "ORTA"
             else -> "İYİ"
         }
         appendLine("• Genel veri kalitesi: $quality")
@@ -176,7 +206,7 @@ class ThubanScan private constructor(
         val top = anomalies.firstOrNull()
         val confidence = when {
             top == null -> "DÜŞÜK"
-            quality == "ZAYIF" -> "DÜŞÜK"
+            quality == "ZAYIF" || stripeRatio > 2f -> "DÜŞÜK"
             width * height < 50 -> if (abs(top.peakZ) >= 3 && top.cells.size >= 2) "ORTA" else "DÜŞÜK"
             abs(top.peakZ) >= 3 && top.cells.size >= 3 -> "YÜKSEK"
             else -> "ORTA"
@@ -186,12 +216,15 @@ class ThubanScan private constructor(
         } else {
             appendLine("En güçlü işaret: ${if (top.positive) "pozitif" else "negatif"} bölge, " +
                 "hat ${top.peakX + 1} / nokta ${top.peakY + 1} çevresi. Güven: $confidence.")
+            val lineShaped = top.cells.size >= 3 && top.cells.map { it.first }.distinct().size == 1
+            if (lineShaped || striped) appendLine("Dikkat: işaret tek bir hat boyunca uzanıyor ya da tarama şeritli; " +
+                "bu desen genelde gömülü bir nesneden çok ölçüm hatasına işaret eder.")
         }
         appendLine()
         appendLine("4) ÖNERİ")
         if (width * height < 50) appendLine("• Izgara seyrek (${width * height} nokta). Aynı alanı daha sık aralıkla (en az 10×10) tekrar tara.")
         if (artifacts.isNotEmpty()) appendLine("• Her hattın başında 1–2 saniye bekle, cihaz dengelensin; dönüşte ölçüm alma.")
-        if (biasRatio > 1.5f) appendLine("• Zikzak yerine tüm hatları AYNI yönde yürü ve cihazı hep aynı açıyla tut.")
+        if (directionCorrected || abs(directionBias) > robustStd) appendLine("• Zikzak yerine tüm hatları AYNI yönde yürü ve cihazı hep aynı açıyla tut.")
         if (top != null) appendLine("• İşaretli bölgeyi 90° döndürülmüş yönde ikinci kez tara; anomali yerinde kalıyorsa gerçektir, kayıyorsa ölçüm hatasıdır.")
         appendLine("• Not: Tek bir tarama kesin sonuç vermez; renkler malzemenin türünü değil, ölçülen alandaki farkı gösterir.")
     }
