@@ -24,6 +24,31 @@
             </intent-filter>
         </activity>
 
+        <!-- Thuban tarama dosyaları: WhatsApp / dosya yöneticisinden "Paylaş" veya "Birlikte aç" -->
+        <activity
+            android:name=".ScanActivity"
+            android:exported="true"
+            android:label="Tarama Analizi">
+            <intent-filter android:label="Metal Dedektörü ile analiz et">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="application/x-thuban" />
+            </intent-filter>
+            <intent-filter android:label="Metal Dedektörü ile analiz et">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -2,6 +2,8 @@ package com.ilkim.metaldedektor
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.widget.FrameLayout
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -48,6 +50,29 @@ class MainActivity : Activity(), Detector.Listener {
     private var tone: ToneGenerator? = null
     private var lastVib = 0L
 
+    private var wizard: CalibrationWizard? = null
+
+    private fun openWizard(frame: FrameLayout) {
+        if (wizard != null) return
+        val w = CalibrationWizard(this,
+            onCalibrate = { detector.calibrate(); meter.clear(); statusTv.text = "Kalibre edildi." },
+            onFinish = { wizard?.view?.let { frame.removeView(it) }; wizard = null })
+        wizard = w
+        frame.addView(w.build(), FrameLayout.LayoutParams(-1, -1))
+    }
+
+    @Deprecated("Activity API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCAN && resultCode == RESULT_OK && data?.data != null) {
+            startActivity(Intent(this, ScanActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                setData(data.data)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        }
+    }
+
     private val prefs by lazy { getSharedPreferences("ayarlar", Context.MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,7 +89,10 @@ class MainActivity : Activity(), Detector.Listener {
         detector.autoZero = prefs.getBoolean("otosifir", false)
         updater = Updater(this) { statusTv.text = it }
 
-        setContentView(buildUi())
+        val frame = FrameLayout(this)
+        frame.addView(buildUi())
+        setContentView(frame)
+        openWizard(frame)   // her açılışta adım adım kalibrasyon
 
         if (!detector.available) {
             statusTv.text = "Bu telefonda manyetometre (pusula sensörü) yok."
@@ -95,6 +123,7 @@ class MainActivity : Activity(), Detector.Listener {
     // ---- Sensör ----
 
     override fun onUpdate(r: Detector.Reading) {
+        wizard?.onReading(r.total)
         ratio = min(r.delta / sensitivity, 1f)
         deltaTv.text = String.format("%.1f", r.delta)
         deltaTv.setTextColor(levelColor(ratio, FG))
@@ -107,6 +136,7 @@ class MainActivity : Activity(), Detector.Listener {
     }
 
     override fun onAccuracy(accuracy: Int) {
+        wizard?.onAccuracy(accuracy)
         accTv.text = when (accuracy) {
             SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> "Sensör doğruluğu: yüksek"
             SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> "Sensör doğruluğu: orta"
@@ -189,6 +219,17 @@ class MainActivity : Activity(), Detector.Listener {
         card2.addView(switch("Otomatik sıfırlama (kaymayı telafi et)", detector.autoZero) {
             detector.autoZero = it; prefs.edit().putBoolean("otosifir", it).apply()
         })
+        card2.addView(button("🧭 Adım adım kalibrasyon", SECONDARY) {
+            (window.decorView.findViewById<View>(android.R.id.content) as? FrameLayout)
+                ?.getChildAt(0)?.let { openWizard(it as FrameLayout) }
+        })
+        card2.addView(button("📡 Thuban tarama dosyası aç", SECONDARY) {
+            try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+                }, REQ_SCAN)
+            } catch (e: Exception) { statusTv.text = "Dosya seçici açılamadı: ${e.message}" }
+        })
         card2.addView(button("Güncellemeleri kontrol et", SECONDARY) { updater.check(manual = true) })
         statusTv = text("", 13f, MUTED).apply { setPadding(0, dp(10), 0, 0) }
         card2.addView(statusTv)
@@ -242,6 +283,7 @@ class MainActivity : Activity(), Detector.Listener {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     companion object {
+        const val REQ_SCAN = 42
         val BG = Color.parseColor("#0F1115")
         val CARD = Color.parseColor("#1A1D24")
         val FG = Color.parseColor("#E8EAF0")
